@@ -100,6 +100,25 @@ def run_monte_carlo(base_sales, base_profit_margin,
         'all_simulations':  simulated_profit
     }
 
+def is_relevant_question(question, llm):
+    relevance_prompt = PromptTemplate(
+        input_variables=["question"],
+        template="""
+You are a filter for a business simulation tool that only handles discount-related what-if questions.
+
+Determine if the following question is asking about changing, increasing, decreasing, or removing discounts in a business context.
+
+Question: {question}
+
+Reply with ONLY one word: YES or NO.
+YES = the question is about discounts or discount changes.
+NO  = the question is unrelated (greetings, random text, other topics).
+"""
+    )
+    chain    = relevance_prompt | llm
+    response = chain.invoke({"question": question})
+    return response.content.strip().upper().startswith("YES")
+
 def parse_question(question, llm):
     parser_prompt = PromptTemplate(
         input_variables=["question"],
@@ -156,6 +175,10 @@ Write exactly 3 sentences. No bullet points. No headers. No technical terms.
 st.title("🪞 AI Digital Twin — Business Simulator")
 st.markdown("Ask any **what-if** question about your business and get instant AI-powered insights.")
 
+# ── Session History init ──────────────────
+if 'history' not in st.session_state:
+    st.session_state.history = []
+
 # Load everything with spinners
 with st.spinner("Loading data..."):
     df = load_data()
@@ -170,6 +193,7 @@ with st.spinner("Building causal model..."):
 base_monthly_sales  = df['Sales'].sum() / 48
 base_profit_margin  = df['Profit'].sum() / df['Sales'].sum()
 baseline_profit     = round(base_monthly_sales * base_profit_margin, 2)
+baseline_annual     = round(baseline_profit * 12, 2)
 
 # LLM
 llm = ChatGroq(model="llama-3.3-70b-versatile", temperature=0)
@@ -177,16 +201,16 @@ llm = ChatGroq(model="llama-3.3-70b-versatile", temperature=0)
 # ── Sidebar ──────────────────────────────
 with st.sidebar:
     st.header("Business Overview")
-    st.metric("Total Sales",        f"${df['Sales'].sum():,.0f}")
-    st.metric("Total Profit",       f"${df['Profit'].sum():,.0f}")
-    st.metric("Profit Margin",      f"{base_profit_margin*100:.1f}%")
-    st.metric("Avg Monthly Sales",  f"${base_monthly_sales:,.0f}")
-    st.metric("Avg Monthly Profit", f"${baseline_profit:,.0f}")
+    st.metric("Total Sales",         f"${df['Sales'].sum():,.0f}")
+    st.metric("Total Profit",        f"${df['Profit'].sum():,.0f}")
+    st.metric("Profit Margin",       f"{base_profit_margin*100:.1f}%")
+    st.metric("Avg Monthly Sales",   f"${base_monthly_sales:,.0f}")
+    st.metric("Avg Monthly Profit",  f"${baseline_profit:,.0f}")
+    st.metric("Avg Annual Profit",   f"${baseline_annual:,.0f}")
     st.divider()
     st.caption("Causal effect of discount on profit")
-    st.metric("Per 10% discount", f"-${abs(causal_effect*0.1):,.2f}")
+    st.metric("Per 10% discount",    f"-${abs(causal_effect*0.1):,.2f}")
 
-# ── Forecast Chart ────────────────────────
 # ── Forecast Chart ────────────────────────
 st.subheader("📈 12-Month Sales Forecast")
 historical = forecast[forecast['ds'] <= df_monthly['ds'].max()]
@@ -214,8 +238,6 @@ fig.add_trace(go.Scatter(
     name='Worst Case', fill='tonexty',
     fillcolor='rgba(127,119,221,0.15)', line=dict(width=0)
 ))
-
-# Manual vertical line using shape instead of add_vline
 fig.update_layout(
     hovermode='x unified',
     plot_bgcolor='rgba(0,0,0,0)',
@@ -254,58 +276,164 @@ if st.button("Run Simulation", type="primary"):
     if not question:
         st.warning("Please enter a question first.")
     else:
-        with st.spinner("Parsing question..."):
-            parsed = parse_question(question, llm)
-            discount_change = parsed['discount_change']
+        with st.spinner("Checking your question..."):
+            relevant = is_relevant_question(question, llm)
 
-        with st.spinner(f"Running 10,000 simulations for: {parsed['description']}..."):
-            result = run_monte_carlo(
-                base_monthly_sales, base_profit_margin,
-                discount_change, causal_effect
+        if not relevant:
+            st.warning("⚠️ This simulator only answers what-if questions about discounts. Try something like: 'What if we increase discount by 15%?'")
+        else:
+            with st.spinner("Parsing question..."):
+                parsed = parse_question(question, llm)
+                discount_change = parsed['discount_change']
+
+            with st.spinner(f"Running 10,000 simulations for: {parsed['description']}..."):
+                result = run_monte_carlo(
+                    base_monthly_sales, base_profit_margin,
+                    discount_change, causal_effect
+                )
+
+            with st.spinner("Generating AI summary..."):
+                summary = get_summary(
+                    question, result, baseline_profit, discount_change, llm
+                )
+
+            # Results
+            st.success("Simulation complete!")
+
+            # ── Monthly metrics ───────────────────
+            st.markdown("#### 📅 Monthly Profit Outcomes")
+            col1, col2, col3 = st.columns(3)
+            col1.metric(
+                "Worst Case (P10)",
+                f"${result['worst_case']:,.2f}",
+                f"{result['worst_case']-baseline_profit:+,.2f} ({((result['worst_case']-baseline_profit)/baseline_profit)*100:+.1f}%) vs baseline"
+            )
+            col2.metric(
+                "Most Likely (P50)",
+                f"${result['most_likely']:,.2f}",
+                f"{result['most_likely']-baseline_profit:+,.2f} ({((result['most_likely']-baseline_profit)/baseline_profit)*100:+.1f}%) vs baseline"
+            )
+            col3.metric(
+                "Best Case (P90)",
+                f"${result['best_case']:,.2f}",
+                f"{result['best_case']-baseline_profit:+,.2f} ({((result['best_case']-baseline_profit)/baseline_profit)*100:+.1f}%) vs baseline"
             )
 
-        with st.spinner("Generating AI summary..."):
-            summary = get_summary(
-                question, result, baseline_profit, discount_change, llm
+            # ── Annualised Impact ─────────────────
+            annual_worst   = round(result['worst_case']  * 12, 2)
+            annual_likely  = round(result['most_likely'] * 12, 2)
+            annual_best    = round(result['best_case']   * 12, 2)
+            annual_impact  = round((result['most_likely'] - baseline_profit) * 12, 2)
+
+            st.markdown("#### 📆 Annualised Profit Outcomes")
+            col4, col5, col6 = st.columns(3)
+            col4.metric(
+                "Worst Case — Annual",
+                f"${annual_worst:,.2f}",
+                f"{annual_worst - baseline_annual:+,.2f} vs annual baseline"
+            )
+            col5.metric(
+                "Most Likely — Annual",
+                f"${annual_likely:,.2f}",
+                f"{annual_likely - baseline_annual:+,.2f} vs annual baseline"
+            )
+            col6.metric(
+                "Best Case — Annual",
+                f"${annual_best:,.2f}",
+                f"{annual_best - baseline_annual:+,.2f} vs annual baseline"
             )
 
-        # Results
-        st.success("Simulation complete!")
+            # ── Annualised impact banner ──────────
+            if annual_impact >= 0:
+                st.success(
+                    f"🟢 This discount change is projected to **gain "
+                    f"${annual_impact:,.2f} per year** compared to current state."
+                )
+            else:
+                st.error(
+                    f"🔴 This discount change is projected to **cost "
+                    f"${abs(annual_impact):,.2f} per year** compared to current state."
+                )
 
-        col1, col2, col3 = st.columns(3)
-        col1.metric("Worst Case (P10)",  f"${result['worst_case']:,.2f}",
-                    f"{result['worst_case']-baseline_profit:+,.2f} vs baseline")
-        col2.metric("Most Likely (P50)", f"${result['most_likely']:,.2f}",
-                    f"{result['most_likely']-baseline_profit:+,.2f} vs baseline")
-        col3.metric("Best Case (P90)",   f"${result['best_case']:,.2f}",
-                    f"{result['best_case']-baseline_profit:+,.2f} vs baseline")
+            # ── Save to session history ───────────
+            st.session_state.history.append({
+                'Question':            question,
+                'Discount Change':     f"{discount_change*100:+.0f}%",
+                'Monthly Worst (P10)': f"${result['worst_case']:,.2f}",
+                'Monthly Likely (P50)':f"${result['most_likely']:,.2f}",
+                'Monthly Best (P90)':  f"${result['best_case']:,.2f}",
+                'Annual Likely':       f"${annual_likely:,.2f}",
+                'Annual Impact':       f"${annual_impact:+,.2f}"
+            })
 
-        # Histogram
-        fig2 = go.Figure()
-        fig2.add_trace(go.Histogram(
-            x=result['all_simulations'],
-            nbinsx=80,
-            marker_color='#7F77DD',
-            opacity=0.75,
-            name='Simulated outcomes'
-        ))
-        fig2.add_vline(x=result['worst_case'],  line_dash='dash',
-                       line_color='#E24B4A', annotation_text='Worst')
-        fig2.add_vline(x=result['most_likely'], line_dash='dash',
-                       line_color='#1D9E75', annotation_text='Most Likely')
-        fig2.add_vline(x=result['best_case'],   line_dash='dash',
-                       line_color='#378ADD', annotation_text='Best')
-        fig2.update_layout(
-            title='Distribution of 10,000 Simulated Outcomes',
-            xaxis_title='Monthly Profit ($)',
-            yaxis_title='Frequency',
-            plot_bgcolor='rgba(0,0,0,0)',
-            paper_bgcolor='rgba(0,0,0,0)',
-            yaxis=dict(gridcolor='rgba(128,128,128,0.2)'),
-            xaxis=dict(gridcolor='rgba(128,128,128,0.2)')
-        )
-        st.plotly_chart(fig2, use_container_width=True)
+            # ── Histogram with baseline line ──────
+            fig2 = go.Figure()
+            fig2.add_trace(go.Histogram(
+                x=result['all_simulations'],
+                nbinsx=80,
+                marker_color='#7F77DD',
+                opacity=0.75,
+                name='Simulated outcomes'
+            ))
+            fig2.add_vline(x=result['worst_case'],  line_dash='dash',
+                           line_color='#E24B4A', annotation_text='Worst')
+            fig2.add_vline(x=result['most_likely'], line_dash='dash',
+                           line_color='#1D9E75', annotation_text='Most Likely')
+            fig2.add_vline(x=result['best_case'],   line_dash='dash',
+                           line_color='#378ADD', annotation_text='Best')
+            fig2.add_vline(
+                x=baseline_profit,
+                line_dash='dot',
+                line_color='yellow',
+                line_width=2,
+                annotation_text='Current Baseline',
+                annotation_font_color='yellow'
+            )
+            fig2.update_layout(
+                title='Distribution of 10,000 Simulated Outcomes',
+                xaxis_title='Monthly Profit ($)',
+                yaxis_title='Frequency',
+                plot_bgcolor='rgba(0,0,0,0)',
+                paper_bgcolor='rgba(0,0,0,0)',
+                yaxis=dict(gridcolor='rgba(128,128,128,0.2)'),
+                xaxis=dict(gridcolor='rgba(128,128,128,0.2)')
+            )
+            st.plotly_chart(fig2, use_container_width=True)
 
-        # AI Summary
-        st.subheader("💬 AI Business Summary")
-        st.info(summary)
+            # ── AI Summary ────────────────────────
+            st.subheader("💬 AI Business Summary")
+            st.info(summary)
+
+            # ── Download CSV ──────────────────────
+            download_df = pd.DataFrame({
+                'Scenario':             [question],
+                'Discount Change':      [f"{discount_change*100:.0f}%"],
+                'Monthly Worst (P10)':  [result['worst_case']],
+                'Monthly Likely (P50)': [result['most_likely']],
+                'Monthly Best (P90)':   [result['best_case']],
+                'Annual Worst':         [annual_worst],
+                'Annual Likely':        [annual_likely],
+                'Annual Best':          [annual_best],
+                'Annual Impact ($)':    [annual_impact],
+                'vs Baseline (%)':      [round(((result['most_likely']-baseline_profit)/baseline_profit)*100, 2)]
+            })
+            st.download_button(
+                label="⬇️ Download Results as CSV",
+                data=download_df.to_csv(index=False),
+                file_name="simulation_result.csv",
+                mime="text/csv"
+            )
+
+# ── Session History Table ─────────────────
+if st.session_state.history:
+    st.divider()
+    st.subheader("📋 Simulation History")
+    st.caption("All scenarios tested this session — compare them side by side.")
+    st.dataframe(
+        pd.DataFrame(st.session_state.history),
+        use_container_width=True,
+        hide_index=True
+    )
+    if st.button("🗑️ Clear History"):
+        st.session_state.history = []
+        st.rerun()
