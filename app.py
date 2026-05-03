@@ -449,7 +449,7 @@ if st.button("Run Simulation", type="primary"):
                         f"{'← discount changed' if cat == category else 'unchanged'}",
                         delta_color="off" if cat != category else "normal"
                     )
-
+ 
             # ── Monthly outcomes ──────────────────
             st.markdown("#### 📅 Monthly Profit Outcomes")
             col1, col2, col3 = st.columns(3)
